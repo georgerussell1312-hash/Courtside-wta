@@ -1,0 +1,363 @@
+"""Courtside WTA: statystyki singlowe z API wtatennis.com."""
+import base64
+import html
+import io
+import re
+from pathlib import Path
+
+import pandas as pd
+import plotly.express as px
+import requests
+import streamlit as st
+from PIL import Image, ImageDraw, ImageFilter
+
+API = "https://api.wtatennis.com/tennis/players"
+PHOTO = "https://wtafiles.blob.core.windows.net/images/headshots/{}.jpg"
+HEADERS = {"User-Agent": "Mozilla/5.0 CourtsideWTA"}
+ROUNDS = {"Q": "QF", "S": "SF"}
+SURFACES = {"Hard": "#3B8BD4", "Clay": "#D2693C", "Grass": "#4C9F5A"}
+
+st.set_page_config(page_title="Courtside WTA", page_icon="🎾", layout="wide")
+
+
+@st.cache_data(ttl=3600, show_spinner="Pobieram dane z WTA…")
+def get_json(url):
+    r = requests.get(url, headers=HEADERS, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+def cut_white(raw):
+    """Zamienia białe tło (połączone z górą i bokami zdjęcia) na przezroczyste."""
+    img = Image.open(io.BytesIO(raw)).convert("RGBA")
+    img.thumbnail((500, 600))
+    w, h = img.size
+    mask = img.convert("RGB").point(lambda v: 255 if v > 232 else 0).convert("L").point(lambda v: 255 if v == 255 else 0)
+    seeds = [(x, 0) for x in range(0, w, 10)] + [(x, y) for x in (0, w - 1) for y in range(0, h, 10)]
+    for xy in seeds:
+        if mask.getpixel(xy) == 255:
+            ImageDraw.floodfill(mask, xy, 128)
+    alpha = mask.point(lambda v: 0 if v == 128 else 255)
+    img.putalpha(alpha.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(1)))
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def photo(pid, name=""):
+    # Własne zdjęcie obok app.py, np. aryna-sabalenka.jpg, ma pierwszeństwo.
+    slug = name.lower().replace(" ", "-")
+    for ext in ("jpg", "jpeg", "png", "webp"):
+        own = Path(__file__).parent / f"{slug}.{ext}"
+        if slug and own.exists():
+            return own.read_bytes()
+    try:
+        r = requests.get(PHOTO.format(pid), headers=HEADERS, timeout=8)
+        r.raise_for_status()
+        return cut_white(r.content) if r.headers.get("content-type", "").startswith("image") else None
+    except (requests.RequestException, OSError):
+        return None
+
+
+def ranking():
+    """Top 200 rankingu: {id: (nazwisko, kraj, miejsce)}."""
+    players = {}
+    for page in (0, 1):
+        try:
+            data = get_json(f"{API}/ranked?type=rankSingles&metric=singles&page={page}&pageSize=100")
+        except (requests.RequestException, ValueError):
+            break
+        if isinstance(data, dict):
+            data = next((v for v in data.values() if isinstance(v, list)), [])
+        for item in data:
+            p = item.get("player") or item
+            if p.get("id"):
+                players[int(p["id"])] = (p.get("fullName", str(p["id"])), p.get("countryCode", "N/A"),
+                                         item.get("ranking") or item.get("rank") or "N/A")
+    return players
+
+
+def parse(data, pid):
+    rows = []
+    for m in data.get("matches", []):
+        score = str(m.get("scores") or "")
+        if m.get("s_d_flag") != "S" or m.get("winner") not in (1, 2) or not re.search(r"\d-\d", score):
+            continue
+        won = m["winner"] == (1 if str(m.get("player_1")) == str(pid) else 2)
+        sets = [(int(a), int(b)) for a, b in re.findall(r"(\d+)-(\d+)", re.sub(r"\(.*?\)", "", score))]
+        # Pełny mecz: ktoś wygrał 2 pełne sety i nie było kreczu.
+        finished = [s for s in sets if max(s) >= 6 and (abs(s[0] - s[1]) >= 2 or max(s) == 7)]
+        full = (len(finished) == len(sets) and max(sum(a > b for a, b in sets), sum(b > a for a, b in sets)) == 2
+                and not re.search("ret|def", score, re.I))
+        # Wynik w API jest podany od strony zwyciężczyni.
+        mine = sets if won else [(b, a) for a, b in sets]
+        t = m.get("tournament") or {}
+        group = t.get("tournamentGroup") or {}
+        opp = m.get("opponent") or {}
+        rnd = str(m.get("round_name") or "")
+        rows.append({
+            "date": str(m.get("StartDate") or "")[:10], "year": int(m.get("tourn_year") or 0),
+            "main": m.get("qpm_flag") == "M", "order": int(m.get("tourn_round") or 0),
+            "event": str(group.get("name") or m.get("TournamentName") or "N/A").title(),
+            "surface": str(m.get("Surface") or "N/A").title(), "round": ROUNDS.get(rnd, rnd),
+            "gid": group.get("id"), "opp_id": opp.get("id"), "opponent": opp.get("fullName", "N/A"),
+            "opp_rank": m.get("rank_2") if m.get("rank_2") not in (0, 9999) else None,
+            "won": won, "score": score, "full": full,
+            "games": sum(a + b for a, b in mine) if full else None,
+            "my_games": sum(a for a, _ in mine) if full else None,
+            "sets": len(sets) if full else None,
+            "first_set": (mine[0][0] > mine[0][1]) if full else None,
+            "tiebreak": any({a, b} == {6, 7} for a, b in sets) if full else None,
+        })
+    df = pd.DataFrame(rows)
+    return df.sort_values(["date", "main", "order"], ascending=False).reset_index(drop=True) if rows else df
+
+
+def all_matches(pid):
+    """WTA oddaje mecze porcjami: zbiera kolejne strony i ostatnie sezony, bez powtórek."""
+    found = {}
+
+    def add(query):
+        before = len(found)
+        for m in get_json(f"{API}/{pid}/matches{query}").get("matches", []):
+            key = tuple(str(m.get(k)) for k in ("StartDate", "tourn_nbr", "tourn_round", "qpm_flag",
+                                                "s_d_flag", "player_2", "scores"))
+            found[key] = m
+        return len(found) > before
+
+    add("")
+    for query in ["?page={}&pageSize=100"] + [f"?year={y}&page={{}}&pageSize=100" for y in (2026, 2025, 2024)]:
+        for page in range(20):
+            try:
+                if not add(query.format(page)) and page:
+                    break
+            except (requests.RequestException, ValueError):
+                break
+    return {"matches": list(found.values())}
+
+
+def card(name, pid, recent, label, values, line):
+    """Karta w stylu bota do typowania: linia, skuteczność i słupki."""
+    hits = [v > line for v in values]
+    top = max(values + [line]) * 1.1
+    bars = "".join(f'<i style="height:{max(100 * v / top, 3):.0f}%;background:{"#33a566" if h else "#b03a30"}">'
+                   f'<b>{v:g}</b></i>' for v, h in zip(values, hits))
+    img = photo(pid, name)
+    img = f'<img src="data:image/jpeg;base64,{base64.b64encode(img).decode()}">' if img else ""
+    st.markdown(f"""<div class="bot">
+<div class="head">{img}<span>{html.escape(name)}</span><small>ostatni rywal:<br>{html.escape(str(recent.opponent.iloc[0]))}</small></div>
+<div class="two"><div class="box"><em>LINIA</em><strong>{line + 0.5:g}+</strong>{label}</div>
+<div class="box cream"><strong>{100 * sum(hits) / len(hits):.0f}%</strong>trafień w ostatnich {len(hits)}</div></div>
+<div class="box"><div class="bars">{bars}<u style="bottom:{100 * line / top:.0f}%"></u></div>
+{line + 0.5:g}+ w {sum(hits)} z {len(hits)} (od lewej najstarszy)</div>
+<div class="box"><strong class="small">{sum(values) / len(values):.1f}</strong> średnio, {label.lower()}</div></div>""",
+                unsafe_allow_html=True)
+
+
+CSS = """<style>
+.stApp{background:#0b1f18}[data-testid="stSidebar"]{background:#102c22}
+.bot{max-width:520px;border:2px solid #f0c566;border-radius:20px;padding:10px;background:#102c22;color:#fff}
+.head{display:flex;gap:10px;align-items:center;background:#7f201c;border-radius:12px;padding:10px;font-weight:700}
+.head img{width:84px;height:96px;margin:-10px 0 -10px -4px;object-fit:cover;object-position:top}
+.head small{margin-left:auto;text-align:right;font-weight:400}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.box{background:#16392b;border-radius:12px;padding:12px;margin-top:8px}
+.box em{display:block;color:#f0c566;font-style:normal;font-weight:700}
+.box strong{display:block;font-size:3.2rem;line-height:1.2}
+.box strong.small{display:inline;font-size:1.8rem}
+.cream{background:#f6e4bd;color:#8a1f1a;text-align:center;border-block:8px solid #b03a30}
+.bars{position:relative;display:flex;gap:4px;align-items:flex-end;height:130px;margin:18px 0 6px}
+.bars i{flex:1;position:relative;border-radius:4px 4px 0 0}
+.bars i b{position:absolute;top:-18px;width:100%;text-align:center;font-size:.75rem;font-style:normal}
+.bars u{position:absolute;left:0;right:0;border-top:2px dashed #f0c566}
+</style>"""
+
+
+def pct(series):
+    s = series.dropna()
+    return f"{100 * s.astype(float).mean():.0f}% ({int(s.sum())}/{len(s)})" if len(s) else "N/A"
+
+
+def stats(df):
+    full = df[df.full]
+    cards = {
+        "Bilans": f"{int(df.won.sum())}-{int((~df.won).sum())}", "Wygrane mecze": pct(df.won),
+        "Wygrany 1. set": pct(full.first_set), "Wygrane 2:0": pct(full.won & (full.sets == 2)),
+        "Mecze 3-setowe": pct(full.sets == 3), "Mecze z tie-breakiem": pct(full.tiebreak),
+        "Śr. gemów w meczu": f"{full.games.mean():.1f}" if len(full) else "N/A",
+        "Śr. gemów zawodniczki": f"{full.my_games.mean():.1f}" if len(full) else "N/A",
+    }
+    cols = st.columns(4)
+    for i, (label, value) in enumerate(cards.items()):
+        cols[i % 4].metric(label, value)
+
+
+def table(df):
+    t = df.assign(W=df.won.map({True: "W", False: "L"}))
+    t = t[["date", "event", "round", "surface", "opponent", "opp_rank", "W", "score", "games"]]
+    t.columns = ["Start turnieju", "Turniej", "Runda", "Kort", "Rywalka", "Ranking rywalki", "W/L",
+                 "Wynik (zwyciężczyni)", "Gemy"]
+    st.dataframe(t, hide_index=True, width="stretch")
+
+
+def serve_stats(m, pid):
+    """Statystyki serwisowe jednego meczu albo None, gdy WTA ich nie ma."""
+    base = f"https://api.wtatennis.com/tennis/tournaments/{int(m.gid)}/{m.year}/matches"
+    want = [tuple(map(int, s)) for s in re.findall(r"(\d+)-(\d+)", re.sub(r"\(.*?\)", "", m.score))]
+    try:
+        for x in get_json(base)["matches"]:
+            ids = (str(x.get("PlayerIDA")), str(x.get("PlayerIDB")))
+            if x.get("DrawMatchType") != "S" or set(ids) != {str(pid), str(int(m.opp_id))}:
+                continue
+            # Te same rywalki mogą grać dwa razy w turnieju (np. WTA Finals), więc porównujemy też wynik.
+            got = re.findall(r"(\d+)-(\d+)", re.sub(r"\(.*?\)", "", str(x.get("ScoreString"))))
+            got = [tuple(map(int, s)) for s in got]
+            if got not in (want, [(b, a) for a, b in want]):
+                continue
+            rows = get_json(f"{base}/{x['MatchID']}/stats")
+            d = next(r for r in rows if r.get("setnum") == 0)
+            k = "a" if ids[0] == str(pid) else "b"
+            o = "b" if k == "a" else "a"
+            return {"Data turnieju": m.date, "Turniej": m.event, "Rywalka": m.opponent,
+                    "Asy": d["aces" + k], "Asy rywalki": d["aces" + o], "Podwójne błędy": d["dblflt" + k],
+                    "serve": d["totservplayed" + k], "in": d["ptsplayed1stserv" + k],
+                    "won1": d["ptswon1stserv" + k], "won": d["ptstotwonserv" + k]}
+    except (requests.RequestException, ValueError, KeyError, TypeError, StopIteration):
+        return None
+    return None
+
+
+st.sidebar.title("🎾 Courtside WTA")
+players = ranking()
+if players:
+    pid = st.sidebar.selectbox("Zawodniczka (wpisz, żeby szukać)", list(players), format_func=lambda i: players[i][0])
+else:
+    st.sidebar.warning("Nie udało się pobrać rankingu. Wpisz ID zawodniczki.")
+    pid = int(st.sidebar.number_input("ID WTA", value=320760, step=1))
+try:
+    career = parse(all_matches(pid), pid)
+except (requests.RequestException, ValueError) as e:
+    st.error(f"WTA nie odpowiada. Odśwież stronę za chwilę. Szczegóły: {e}")
+    st.stop()
+if career.empty:
+    st.info("Brak meczów singlowych dla tej zawodniczki.")
+    st.stop()
+
+st.markdown(CSS, unsafe_allow_html=True)
+name, country, rank = players.get(pid, (f"ID {pid}", "N/A", "N/A"))
+left, right = st.columns([1, 4])
+if photo(pid, name):
+    left.image(photo(pid, name), width=150)
+right.title(name)
+right.write(f"Kraj: {country} | Ranking: {rank} | Ostatni turniej w danych od: {career.date.iloc[0]}")
+
+season = st.sidebar.selectbox("Sezon", ["Wszystkie"] + sorted(career.year.unique().tolist(), reverse=True), index=1)
+surface = st.sidebar.selectbox("Nawierzchnia", ["Wszystkie", *SURFACES])
+view = st.sidebar.radio("Widok", ["Karta", "Forma", "Serwis", "H2H", "Nawierzchnie", "Turniej"])
+df = career if season == "Wszystkie" else career[career.year == season]
+if surface != "Wszystkie":
+    df = df[df.surface == surface]
+
+if career.year.max() < 2026:
+    st.warning(f"WTA oddała mecze tylko do {career.year.max()} roku.")
+
+if view == "Karta":
+    kinds = {"Gemy w meczu": ("games", 21.5), "Gemy zawodniczki": ("my_games", 11.5),
+             "Asy": ("Asy", 3.5), "Podwójne błędy": ("Podwójne błędy", 2.5)}
+    kind = st.selectbox("Co sprawdzasz?", list(kinds))
+    field, default = kinds[kind]
+    line = st.number_input("Linia", 0.5, 40.5, default, 1.0)
+    base = df[df.full]
+    if field in ("games", "my_games"):
+        recent = base.head(10)
+        values = [float(v) for v in recent[field]]
+    else:
+        recent = base.head(10)
+        got = [(i, serve_stats(m, pid)) for i, m in zip(recent.index, recent.itertuples())
+               if pd.notna(m.gid) and pd.notna(m.opp_id)]
+        got = [(i, g) for i, g in got if g]
+        recent = recent.loc[[i for i, _ in got]]
+        values = [float(g[field]) for _, g in got]
+    if values:
+        card(name, pid, recent, kind, values[::-1], line)
+    else:
+        st.info("N/A: brak danych dla tych filtrów.")
+elif view == "Forma":
+    n = st.radio("Ostatnie mecze", [5, 10, 15, 20, "Całość"], horizontal=True)
+    recent = df if n == "Całość" else df.head(n)
+    if recent.empty:
+        st.info("Brak meczów dla tych filtrów.")
+        st.stop()
+    stats(recent)
+    full = recent[recent.full].iloc[::-1].reset_index(drop=True)
+    if len(full):
+        line = st.slider("Linia gemów (over/under)", 15.5, 30.5, 21.5, 1.0)
+        st.metric(f"Over {line}", pct(full.games > line))
+        fig = px.bar(full, y="games", hover_data=["opponent", "score"], labels={"games": "Gemy", "index": "Mecz"})
+        fig.add_hline(y=line, line_color="#D7E84A")
+        st.plotly_chart(fig, width="stretch")
+    table(recent)
+elif view == "Serwis":
+    n = st.radio("Ostatnie mecze", [5, 10, 15, 20], horizontal=True)
+    found = []
+    with st.spinner("Pobieram statystyki meczów…"):
+        for m in df.head(n).itertuples():
+            if pd.notna(m.gid) and pd.notna(m.opp_id):
+                found.append(serve_stats(m, pid))
+    found = [f for f in found if f]
+    st.caption(f"Statystyki serwisu znalezione dla {len(found)} z {len(df.head(n))} meczów.")
+    if not found:
+        st.info("N/A: brak statystyk serwisu dla tych meczów.")
+        st.stop()
+    sv = pd.DataFrame(found)
+    total = sv[["serve", "in", "won1", "won"]].sum()
+    share = lambda a, b: f"{100 * a / b:.1f}%" if b else "N/A"
+    values = {"Asy na mecz": f"{sv['Asy'].mean():.1f}", "Podwójne na mecz": f"{sv['Podwójne błędy'].mean():.1f}",
+              "1. serwis w korcie": share(total["in"], total.serve),
+              "Punkty po 1. serwisie": share(total.won1, total["in"]),
+              "Punkty po 2. serwisie": share(total.won - total.won1, total.serve - total["in"])}
+    for col, (label, value) in zip(st.columns(5), values.items()):
+        col.metric(label, value)
+    for what in ["Asy", "Podwójne błędy"]:
+        line = st.slider(f"Linia: {what.lower()}", 0.5, 20.5, 4.5 if what == "Asy" else 3.5, 1.0)
+        st.metric(f"{what} over {line}", pct(sv[what] > line))
+        st.plotly_chart(px.bar(sv.iloc[::-1], y=what, hover_data=["Rywalka", "Turniej"]), width="stretch")
+    st.dataframe(sv.drop(columns=["serve", "in", "won1", "won"]), hide_index=True, width="stretch")
+elif view == "H2H":
+    rivals = career.dropna(subset=["opp_id"]).drop_duplicates("opp_id").sort_values("opponent")
+    names = dict(zip(rivals.opp_id, rivals.opponent))
+    other = st.selectbox("Rywalka (tylko te, z którymi grała)", list(names), format_func=names.get)
+    h2h = career[career.opp_id == other]  # cała kariera, bez filtrów
+    st.caption("H2H obejmuje całą karierę i wszystkie nawierzchnie.")
+    stats(h2h)
+    table(h2h)
+elif view == "Nawierzchnie":
+    base = career if season == "Wszystkie" else career[career.year == season]
+    for s in SURFACES:
+        st.subheader(s)
+        part = base[base.surface == s]
+        if len(part):
+            stats(part)
+        else:
+            st.write("0-0, brak meczów.")
+else:
+    events = sorted(set(career.event) | {"Australian Open", "Roland Garros", "Wimbledon", "Us Open"})
+    event = st.selectbox("Turniej", events)
+    h = career[career.event == event]  # wszystkie sezony
+    if h.empty:
+        st.info("0-0, brak wcześniejszych występów.")
+    else:
+        title = ((h["round"] == "F") & h.won).any()
+        order = ["R128", "R64", "R32", "R16", "QF", "SF", "F"]
+        reached = [r for r in order if r in set(h[h.main]["round"])]
+        st.metric("Najlepszy wynik", "Tytuł" if title else (reached[-1] if reached else "Kwalifikacje / grupa"))
+        st.metric("Występy", h.year.nunique())
+        stats(h)
+        by_year = h.groupby("year").won.agg(Wygrane="sum", Mecze="count")
+        by_year["Porażki"] = by_year.Mecze - by_year.Wygrane
+        st.plotly_chart(px.bar(by_year.reset_index(), x="year", y=["Wygrane", "Porażki"]), width="stretch")
+        table(h)
+
+st.caption("Dane: wtatennis.com (nieoficjalne użycie API). Krecze i niedokończone mecze nie liczą się "
+           "do statystyk gemów i setów. Statystyki nie gwarantują wygranej.")
