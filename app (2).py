@@ -48,10 +48,12 @@ def cut_white(raw):
 def photo(pid, name=""):
     # Własne zdjęcie obok app.py, np. aryna-sabalenka.jpg, ma pierwszeństwo.
     slug = name.lower().replace(" ", "-")
-    for ext in ("jpg", "jpeg", "png", "webp"):
-        own = Path(__file__).parent / f"{slug}.{ext}"
-        if slug and own.exists():
-            return own.read_bytes()
+    root = Path(__file__).parent
+    for folder in (root, root / "photos"):
+        for ext in ("png", "jpg", "jpeg", "webp"):
+            own = folder / f"{slug}.{ext}"
+            if slug and own.exists():
+                return own.read_bytes()
     try:
         r = requests.get(PHOTO.format(pid), headers=HEADERS, timeout=8)
         r.raise_for_status()
